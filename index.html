@@ -105,7 +105,7 @@
     <div class="controls">
       <button id="start-btn" type="button" onclick="init()">Bật Camera</button>
       <button id="scan-btn" class="scan-btn" type="button" onclick="scanNow()" disabled>Quét Ngay</button>
-      <button id="stop-btn" class="stop-btn" type="button" onclick="stopCamera()">Tắt Camera</button>
+      <button id="stop-btn" class="stop-btn" type="button" onclick="stopCamera('Đã tắt camera thủ công')">Tắt Camera</button>
     </div>
     <div id="status">Chưa khởi động camera</div>
     <div id="webcam-box"></div>
@@ -125,7 +125,7 @@
     const TARGET_SIZE = 96;
     const THRESHOLD = 0.65;
     const WATER_DIFF_THRESHOLD = 0.18;
-    const AUTO_OFF_AFTER_SCAN_MS = 10000;
+    const AUTO_OFF_AFTER_SCAN_MS = 20000;
 
     const BOTTLE_KEYWORDS = ["chai", "bottle", "nhua", "pet"];
     const EXCLUDED_KEYWORDS = ["lon", "can", "thiec", "nhom", "alu"];
@@ -136,6 +136,8 @@
     let mediaStream = null;
     let isRunning = false;
     let autoOffTimer = null;
+    let autoOffCountdownInterval = null;
+    let autoOffDeadline = 0;
 
     let workCanvas = null;
     let workCtx = null;
@@ -145,12 +147,43 @@
         clearTimeout(autoOffTimer);
         autoOffTimer = null;
       }
+      if (autoOffCountdownInterval) {
+        clearInterval(autoOffCountdownInterval);
+        autoOffCountdownInterval = null;
+      }
+      autoOffDeadline = 0;
     }
 
-    function scheduleAutoOff10s() {
+    function updateAutoOffText(summaryEl) {
+      if (!summaryEl || !autoOffDeadline) return;
+      const remainSec = Math.max(0, Math.ceil((autoOffDeadline - Date.now()) / 1000));
+      const line = `Không quét thêm trong <strong>${remainSec}s</strong> (20s) camera sẽ tự tắt.`;
+      if (summaryEl.innerHTML.includes("camera sẽ tự tắt.")) {
+        summaryEl.innerHTML = summaryEl.innerHTML.replace(
+          /Không quét thêm trong <strong>[^<]+<\/strong> \(20s\) camera sẽ tự tắt\./i,
+          line
+        );
+      } else {
+        summaryEl.innerHTML += `<br>${line}`;
+      }
+    }
+
+    function scheduleAutoOff20s() {
       clearAutoOffTimer();
+      autoOffDeadline = Date.now() + AUTO_OFF_AFTER_SCAN_MS;
+      const summaryEl = document.getElementById("check-summary");
+      updateAutoOffText(summaryEl);
+
+      autoOffCountdownInterval = setInterval(() => {
+        if (!isRunning) {
+          clearAutoOffTimer();
+          return;
+        }
+        updateAutoOffText(document.getElementById("check-summary"));
+      }, 500);
+
       autoOffTimer = setTimeout(() => {
-        stopCamera("Đã tự tắt camera sau 10 giây không quét thêm");
+        stopCamera("Đã tự tắt camera sau 20 giây không quét thêm");
       }, AUTO_OFF_AFTER_SCAN_MS);
     }
 
@@ -393,7 +426,7 @@
         const probs = await predictFrame(videoEl);
         const waterInfo = estimateWaterAndWeight(gray96);
         handleScanResult(probs, waterInfo);
-        scheduleAutoOff10s();
+        scheduleAutoOff20s();
       } finally {
         if (isRunning && scanBtn) {
           scanBtn.disabled = false;
@@ -425,7 +458,7 @@
       if (!validBottle) {
         if (rewardBox) rewardBox.style.display = "none";
         if (summaryEl) {
-          summaryEl.innerHTML = `<span class="reject-text">Không hợp lệ:</span> Chỉ nhận chai nhựa rỗng (${detectedLabel || "N/A"} - ${(bestProb * 100).toFixed(1)}%).<br>Không quét thêm trong 10 giây sẽ tự tắt camera.`;
+          summaryEl.innerHTML = `<span class="reject-text">Không hợp lệ:</span> Chỉ nhận chai nhựa rỗng (${detectedLabel || "N/A"} - ${(bestProb * 100).toFixed(1)}%).<br>Không quét thêm trong <strong>20s</strong> (20s) camera sẽ tự tắt.`;
         }
         return;
       }
@@ -433,13 +466,13 @@
       if (waterInfo.hasWater) {
         if (rewardBox) rewardBox.style.display = "none";
         if (summaryEl) {
-          summaryEl.innerHTML = `<span class="reject-text">Loại bỏ (nghi có nước):</span> Ước lượng ~${waterInfo.estWeightG}g (chênh sáng d=${waterInfo.darknessDiff.toFixed(2)}).<br>Không quét thêm trong 10 giây sẽ tự tắt camera.`;
+          summaryEl.innerHTML = `<span class="reject-text">Loại bỏ (nghi có nước):</span> Ước lượng ~${waterInfo.estWeightG}g (chênh sáng d=${waterInfo.darknessDiff.toFixed(2)}).<br>Không quét thêm trong <strong>20s</strong> (20s) camera sẽ tự tắt.`;
         }
         return;
       }
 
       if (summaryEl) {
-        summaryEl.innerHTML = `<span class="accept-text">Chấp nhận chai rỗng:</span> ${detectedLabel} (${(bestProb * 100).toFixed(1)}%) | Ước lượng ~${waterInfo.estWeightG}g.<br>Không quét thêm trong 10 giây sẽ tự tắt camera.`;
+        summaryEl.innerHTML = `<span class="accept-text">Chấp nhận chai rỗng:</span> ${detectedLabel} (${(bestProb * 100).toFixed(1)}%) | Ước lượng ~${waterInfo.estWeightG}g.<br>Không quét thêm trong <strong>20s</strong> (20s) camera sẽ tự tắt.`;
       }
       showEVoucher(detectedLabel, waterInfo.estWeightG);
     }
