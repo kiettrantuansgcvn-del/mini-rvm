@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Mini RVM - Nhận diện chai nhựa (96x96x1)</title>
+  <title>Mini RVM - Nhận diện chai nhựa</title>
   <style>
     body {
       font-family: Arial, sans-serif;
@@ -14,14 +14,13 @@
       display: flex;
       flex-direction: column;
       align-items: center;
-      gap: 16px;
     }
     .panel {
       background: #ffffff;
       border-radius: 12px;
       padding: 20px;
       box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
-      max-width: 540px;
+      max-width: 520px;
       width: 100%;
       text-align: center;
     }
@@ -30,6 +29,7 @@
       justify-content: center;
       gap: 10px;
       flex-wrap: wrap;
+      margin-top: 12px;
     }
     button {
       background: #198754;
@@ -40,8 +40,11 @@
       font-size: 15px;
       cursor: pointer;
     }
-    button:hover {
-      background: #157347;
+    button.scan-btn {
+      background: #0d6efd;
+    }
+    button.stop-btn {
+      background: #6c757d;
     }
     button:disabled {
       background: #9fb3a8;
@@ -66,7 +69,7 @@
       text-align: left;
     }
     .pred-row {
-      margin: 8px 0;
+      margin: 6px 0;
       font-size: 14px;
     }
     #check-summary {
@@ -98,15 +101,16 @@
 </head>
 <body>
   <div class="panel">
-    <h2>Trạm Nhận Diện Tái Chế Mini-RVM (Chai Nhựa)</h2>
+    <h2>Trạm Nhận Diện Tái Chế Mini-RVM</h2>
     <div class="controls">
       <button id="start-btn" type="button" onclick="init()">Bật Camera</button>
-      <button id="stop-btn" type="button" onclick="stopCamera()">Tắt Camera</button>
+      <button id="scan-btn" class="scan-btn" type="button" onclick="scanNow()" disabled>Quét Ngay</button>
+      <button id="stop-btn" class="stop-btn" type="button" onclick="stopCamera()">Tắt Camera</button>
     </div>
     <div id="status">Chưa khởi động camera</div>
     <div id="webcam-box"></div>
     <div id="label-container"></div>
-    <div id="check-summary">Chờ đặt chai nhựa đứng yên 2 giây để quét...</div>
+    <div id="check-summary">Đặt chai nhựa vào camera rồi bấm <strong>Quét Ngay</strong>.</div>
     <div id="reward-box">
       <strong>Đã xác nhận chai nhựa tái chế!</strong>
       <div id="reward-detail"></div>
@@ -119,31 +123,36 @@
     const MODEL_URL = "./model.json";
     const METADATA_URL = "./metadata.json";
     const TARGET_SIZE = 96;
-    const THRESHOLD = 0.85;
-    const STABLE_MS = 2000;            // Giữ yên 2 giây trước khi quét chai nhựa
-    const MOTION_THRESHOLD = 0.035;    // Ngưỡng lệch khung hình (0..1) coi là đang chuyển động
-    const WATER_DIFF_THRESHOLD = 0.18; // Chênh sáng nửa trên/dưới để ước lượng chai có nước
-    const COOLDOWN_MS = 2500;
+    const THRESHOLD = 0.65;
+    const WATER_DIFF_THRESHOLD = 0.18;
+    const AUTO_OFF_AFTER_SCAN_MS = 10000;
 
-    // Chỉ nhận diện lớp chai nhựa; loại trừ lon/thiếc và nền/không hợp lệ
     const BOTTLE_KEYWORDS = ["chai", "bottle", "nhua", "pet"];
-    const EXCLUDED_KEYWORDS = [
-      "lon", "can", "thiec", "nhom", "alu",
-      "background", "nen", "trong", "empty", "khong", "invalid"
-    ];
+    const EXCLUDED_KEYWORDS = ["lon", "can", "thiec", "nhom", "alu"];
 
     let model = null;
     let labels = [];
     let videoEl = null;
     let mediaStream = null;
     let isRunning = false;
-    let lastTriggeredAt = 0;
+    let autoOffTimer = null;
 
-    let motionCanvas = null;
-    let motionCtx = null;
-    let prevGray = null;
-    let stableSince = null;
-    let scannedCurrentItem = false;
+    let workCanvas = null;
+    let workCtx = null;
+
+    function clearAutoOffTimer() {
+      if (autoOffTimer) {
+        clearTimeout(autoOffTimer);
+        autoOffTimer = null;
+      }
+    }
+
+    function scheduleAutoOff10s() {
+      clearAutoOffTimer();
+      autoOffTimer = setTimeout(() => {
+        stopCamera("Đã tự tắt camera sau 10 giây không quét thêm");
+      }, AUTO_OFF_AFTER_SCAN_MS);
+    }
 
     function playChime() {
       try {
@@ -163,14 +172,14 @@
     function normalizeLabel(labelName) {
       return String(labelName || "")
         .normalize("NFD")
-        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/[̀-ͯ]/g, "")
         .toLowerCase()
         .trim();
     }
 
     function isExcludedLabel(labelName) {
       const norm = normalizeLabel(labelName);
-      if (!norm) return true;
+      if (!norm) return false;
       return EXCLUDED_KEYWORDS.some((kw) => norm.includes(kw));
     }
 
@@ -181,10 +190,6 @@
     }
 
     function showEVoucher(itemLabel, estWeightG) {
-      const now = Date.now();
-      if (now - lastTriggeredAt < COOLDOWN_MS) return;
-      lastTriggeredAt = now;
-
       const voucherCode = "RVM-" + Math.random().toString(36).substring(2, 8).toUpperCase();
       const issuedAt = new Date().toLocaleTimeString("vi-VN");
       const voucherUrl = new URL(`./voucher.html?code=${encodeURIComponent(voucherCode)}`, window.location.href).href;
@@ -216,15 +221,9 @@
       }
     }
 
-    function resetStabilityState() {
-      stableSince = null;
-      scannedCurrentItem = false;
-    }
-
-    function stopCamera() {
+    function stopCamera(reasonText = "Đã tắt camera") {
+      clearAutoOffTimer();
       isRunning = false;
-      resetStabilityState();
-      prevGray = null;
 
       if (mediaStream) {
         mediaStream.getTracks().forEach((track) => track.stop());
@@ -242,21 +241,20 @@
       }
 
       const startBtn = document.getElementById("start-btn");
-      if (startBtn) {
-        startBtn.disabled = false;
-      }
+      const scanBtn = document.getElementById("scan-btn");
+      if (startBtn) startBtn.disabled = false;
+      if (scanBtn) scanBtn.disabled = true;
 
       const statusEl = document.getElementById("status");
-      if (statusEl) {
-        statusEl.textContent = "Đã tắt camera";
-      }
+      if (statusEl) statusEl.textContent = reasonText;
     }
 
     async function init() {
       if (isRunning) return;
       const statusEl = document.getElementById("status");
-      const btnEl = document.getElementById("start-btn");
-      btnEl.disabled = true;
+      const startBtn = document.getElementById("start-btn");
+      const scanBtn = document.getElementById("scan-btn");
+      startBtn.disabled = true;
       statusEl.textContent = "Đang tải model.json và metadata.json...";
 
       try {
@@ -291,12 +289,10 @@
         videoEl.srcObject = stream;
         mediaStream = stream;
 
-        motionCanvas = document.createElement("canvas");
-        motionCanvas.width = TARGET_SIZE;
-        motionCanvas.height = TARGET_SIZE;
-        motionCtx = motionCanvas.getContext("2d", { willReadFrequently: true });
-        prevGray = null;
-        resetStabilityState();
+        workCanvas = document.createElement("canvas");
+        workCanvas.width = TARGET_SIZE;
+        workCanvas.height = TARGET_SIZE;
+        workCtx = workCanvas.getContext("2d", { willReadFrequently: true });
 
         const boxEl = document.getElementById("webcam-box");
         boxEl.innerHTML = "";
@@ -307,34 +303,24 @@
         });
 
         isRunning = true;
-        statusEl.textContent = "Camera đang hoạt động (đầu vào chuẩn 96x96x1)";
-        requestAnimationFrame(loop);
+        scanBtn.disabled = false;
+        statusEl.textContent = "Camera đã sẵn sàng — đặt chai rồi bấm Quét Ngay";
       } catch (err) {
         console.error(err);
         statusEl.textContent = "Lỗi khởi tạo: " + err.message;
-        btnEl.disabled = false;
+        startBtn.disabled = false;
+        scanBtn.disabled = true;
       }
     }
 
     function captureGrayFrame96() {
-      motionCtx.drawImage(videoEl, 0, 0, TARGET_SIZE, TARGET_SIZE);
-      const rgba = motionCtx.getImageData(0, 0, TARGET_SIZE, TARGET_SIZE).data;
+      workCtx.drawImage(videoEl, 0, 0, TARGET_SIZE, TARGET_SIZE);
+      const rgba = workCtx.getImageData(0, 0, TARGET_SIZE, TARGET_SIZE).data;
       const gray = new Float32Array(TARGET_SIZE * TARGET_SIZE);
       for (let i = 0, p = 0; i < rgba.length; i += 4, p++) {
         gray[p] = (0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2]) / 255.0;
       }
       return gray;
-    }
-
-    function computeMotionScore(currGray) {
-      if (!prevGray || prevGray.length !== currGray.length) {
-        return 1.0;
-      }
-      let sumDiff = 0;
-      for (let i = 0; i < currGray.length; i++) {
-        sumDiff += Math.abs(currGray[i] - prevGray[i]);
-      }
-      return sumDiff / currGray.length;
     }
 
     function estimateWaterAndWeight(gray96) {
@@ -372,48 +358,6 @@
       return { hasWater, estWeightG, darknessDiff };
     }
 
-    async function loop() {
-      if (!isRunning || !model || !videoEl) return;
-
-      if (videoEl.readyState >= 2 && motionCtx) {
-        const now = Date.now();
-        const currGray = captureGrayFrame96();
-        const motionScore = computeMotionScore(currGray);
-        prevGray = currGray;
-
-        const summaryEl = document.getElementById("check-summary");
-
-        if (motionScore > MOTION_THRESHOLD) {
-          stableSince = now;
-          scannedCurrentItem = false;
-          if (summaryEl) {
-            summaryEl.innerHTML = "Đang có chuyển động... vui lòng giữ chai nhựa đứng yên 2 giây.";
-          }
-        } else {
-          if (stableSince === null) {
-            stableSince = now;
-          }
-          const elapsed = now - stableSince;
-          const remainSec = Math.max(0, (STABLE_MS - elapsed) / 1000).toFixed(1);
-
-          if (!scannedCurrentItem) {
-            if (elapsed < STABLE_MS) {
-              if (summaryEl) {
-                summaryEl.innerHTML = `Đang giữ yên... quét sau <strong>${remainSec}s</strong>`;
-              }
-            } else {
-              scannedCurrentItem = true;
-              const probs = await predictFrame(videoEl);
-              const waterInfo = estimateWaterAndWeight(currGray);
-              handleScanResult(probs, waterInfo);
-            }
-          }
-        }
-      }
-
-      requestAnimationFrame(loop);
-    }
-
     async function predictFrame(source) {
       const inputTensor = tf.tidy(() => {
         const raw = tf.browser.fromPixels(source);
@@ -435,6 +379,25 @@
         return Array.from(data);
       } finally {
         inputTensor.dispose();
+      }
+    }
+
+    async function scanNow() {
+      if (!isRunning || !model || !videoEl || videoEl.readyState < 2) return;
+
+      const scanBtn = document.getElementById("scan-btn");
+      scanBtn.disabled = true;
+
+      try {
+        const gray96 = captureGrayFrame96();
+        const probs = await predictFrame(videoEl);
+        const waterInfo = estimateWaterAndWeight(gray96);
+        handleScanResult(probs, waterInfo);
+        scheduleAutoOff10s();
+      } finally {
+        if (isRunning && scanBtn) {
+          scanBtn.disabled = false;
+        }
       }
     }
 
@@ -462,7 +425,7 @@
       if (!validBottle) {
         if (rewardBox) rewardBox.style.display = "none";
         if (summaryEl) {
-          summaryEl.innerHTML = `<span class="reject-text">Không hợp lệ:</span> Chỉ nhận chai nhựa rỗng (${detectedLabel || "N/A"} - ${(bestProb * 100).toFixed(1)}%).`;
+          summaryEl.innerHTML = `<span class="reject-text">Không hợp lệ:</span> Chỉ nhận chai nhựa rỗng (${detectedLabel || "N/A"} - ${(bestProb * 100).toFixed(1)}%).<br>Không quét thêm trong 10 giây sẽ tự tắt camera.`;
         }
         return;
       }
@@ -470,13 +433,13 @@
       if (waterInfo.hasWater) {
         if (rewardBox) rewardBox.style.display = "none";
         if (summaryEl) {
-          summaryEl.innerHTML = `<span class="reject-text">Loại bỏ (nghi có nước):</span> Ước lượng ~${waterInfo.estWeightG}g (chênh sáng d=${waterInfo.darknessDiff.toFixed(2)}). Vui lòng đổ hết nước trước khi tái chế.`;
+          summaryEl.innerHTML = `<span class="reject-text">Loại bỏ (nghi có nước):</span> Ước lượng ~${waterInfo.estWeightG}g (chênh sáng d=${waterInfo.darknessDiff.toFixed(2)}).<br>Không quét thêm trong 10 giây sẽ tự tắt camera.`;
         }
         return;
       }
 
       if (summaryEl) {
-        summaryEl.innerHTML = `<span class="accept-text">Chấp nhận chai rỗng:</span> ${detectedLabel} (${(bestProb * 100).toFixed(1)}%) | Ước lượng ~${waterInfo.estWeightG}g (d=${waterInfo.darknessDiff.toFixed(2)}).`;
+        summaryEl.innerHTML = `<span class="accept-text">Chấp nhận chai rỗng:</span> ${detectedLabel} (${(bestProb * 100).toFixed(1)}%) | Ước lượng ~${waterInfo.estWeightG}g.<br>Không quét thêm trong 10 giây sẽ tự tắt camera.`;
       }
       showEVoucher(detectedLabel, waterInfo.estWeightG);
     }
