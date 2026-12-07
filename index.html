@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mini RVM - Nhận diện chai nhựa (96x96x1)</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      background: #f4f7f5;
+      color: #1b262c;
+      margin: 0;
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 16px;
+    }
+    .panel {
+      background: #ffffff;
+      border-radius: 12px;
+      padding: 20px;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
+      max-width: 540px;
+      width: 100%;
+      text-align: center;
+    }
+    .controls {
+      display: flex;
+      justify-content: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    button {
+      background: #198754;
+      color: #fff;
+      border: none;
+      padding: 10px 18px;
+      border-radius: 8px;
+      font-size: 15px;
+      cursor: pointer;
+    }
+    button:hover {
+      background: #157347;
+    }
+    button:disabled {
+      background: #9fb3a8;
+      cursor: not-allowed;
+    }
+    #status {
+      margin-top: 12px;
+      font-weight: bold;
+      color: #2b414d;
+    }
+    #webcam-box {
+      margin-top: 14px;
+      display: flex;
+      justify-content: center;
+    }
+    video {
+      border-radius: 8px;
+      background: #000;
+    }
+    #label-container {
+      margin-top: 14px;
+      text-align: left;
+    }
+    .pred-row {
+      margin: 8px 0;
+      font-size: 14px;
+    }
+    #check-summary {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: #f1f5f7;
+      font-size: 14px;
+      text-align: left;
+      line-height: 1.5;
+    }
+    .reject-text {
+      color: #b42318;
+      font-weight: bold;
+    }
+    .accept-text {
+      color: #198754;
+      font-weight: bold;
+    }
+    #reward-box {
+      display: none;
+      margin-top: 16px;
+      padding: 14px;
+      border-radius: 10px;
+      background: #e9f7ef;
+      border: 1px solid #198754;
+    }
+  </style>
+</head>
+<body>
+  <div class="panel">
+    <h2>Trạm Nhận Diện Tái Chế Mini-RVM (Chai Nhựa)</h2>
+    <div class="controls">
+      <button id="start-btn" type="button" onclick="init()">Bật Camera</button>
+      <button id="stop-btn" type="button" onclick="stopCamera()">Tắt Camera</button>
+    </div>
+    <div id="status">Chưa khởi động camera</div>
+    <div id="webcam-box"></div>
+    <div id="label-container"></div>
+    <div id="check-summary">Chờ đặt chai nhựa đứng yên 2 giây để quét...</div>
+    <div id="reward-box">
+      <strong>Đã xác nhận chai nhựa tái chế!</strong>
+      <div id="reward-detail"></div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
+  <script>
+    const MODEL_URL = "./model.json";
+    const METADATA_URL = "./metadata.json";
+    const TARGET_SIZE = 96;
+    const THRESHOLD = 0.85;
+    const STABLE_MS = 2000;            // Giữ yên 2 giây trước khi quét chai nhựa
+    const MOTION_THRESHOLD = 0.035;    // Ngưỡng lệch khung hình (0..1) coi là đang chuyển động
+    const WATER_DIFF_THRESHOLD = 0.18; // Chênh sáng nửa trên/dưới để ước lượng chai có nước
+    const COOLDOWN_MS = 2500;
+
+    // Chỉ nhận diện lớp chai nhựa; loại trừ lon/thiếc và nền/không hợp lệ
+    const BOTTLE_KEYWORDS = ["chai", "bottle", "nhua", "pet"];
+    const EXCLUDED_KEYWORDS = [
+      "lon", "can", "thiec", "nhom", "alu",
+      "background", "nen", "trong", "empty", "khong", "invalid"
+    ];
+
+    let model = null;
+    let labels = [];
+    let videoEl = null;
+    let mediaStream = null;
+    let isRunning = false;
+    let lastTriggeredAt = 0;
+
+    let motionCanvas = null;
+    let motionCtx = null;
+    let prevGray = null;
+    let stableSince = null;
+    let scannedCurrentItem = false;
+
+    function playChime() {
+      try {
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = 880;
+        gain.gain.value = 0.15;
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.18);
+      } catch (_) {}
+    }
+
+    function normalizeLabel(labelName) {
+      return String(labelName || "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .trim();
+    }
+
+    function isExcludedLabel(labelName) {
+      const norm = normalizeLabel(labelName);
+      if (!norm) return true;
+      return EXCLUDED_KEYWORDS.some((kw) => norm.includes(kw));
+    }
+
+    function isValidBottleLabel(labelName) {
+      const norm = normalizeLabel(labelName);
+      if (!norm || isExcludedLabel(labelName)) return false;
+      return BOTTLE_KEYWORDS.some((kw) => norm.includes(kw));
+    }
+
+    function showEVoucher(itemLabel, estWeightG) {
+      const now = Date.now();
+      if (now - lastTriggeredAt < COOLDOWN_MS) return;
+      lastTriggeredAt = now;
+
+      const voucherCode = "RVM-" + Math.random().toString(36).substring(2, 8).toUpperCase();
+      const issuedAt = new Date().toLocaleTimeString("vi-VN");
+      const voucherUrl = new URL(`./voucher.html?code=${encodeURIComponent(voucherCode)}`, window.location.href).href;
+
+      const detailEl = document.getElementById("reward-detail");
+      if (detailEl) {
+        detailEl.innerHTML = `
+          <div>Mã vé điện tử: <strong>${voucherCode}</strong></div>
+          <div>Vật phẩm: ${itemLabel} (~${estWeightG}g) (${issuedAt})</div>
+          <div id="voucher-qr" style="margin-top:8px;"></div>
+        `;
+      }
+
+      const rewardBox = document.getElementById("reward-box");
+      if (rewardBox) {
+        rewardBox.style.display = "block";
+      }
+
+      playChime();
+
+      const qrEl = document.getElementById("voucher-qr");
+      if (qrEl && typeof QRCode !== "undefined") {
+        qrEl.innerHTML = "";
+        new QRCode(qrEl, {
+          text: voucherUrl,
+          width: 170,
+          height: 170
+        });
+      }
+    }
+
+    function resetStabilityState() {
+      stableSince = null;
+      scannedCurrentItem = false;
+    }
+
+    function stopCamera() {
+      isRunning = false;
+      resetStabilityState();
+      prevGray = null;
+
+      if (mediaStream) {
+        mediaStream.getTracks().forEach((track) => track.stop());
+        mediaStream = null;
+      }
+
+      if (videoEl && videoEl.srcObject) {
+        videoEl.srcObject.getTracks().forEach((track) => track.stop());
+        videoEl.srcObject = null;
+      }
+
+      const webcamBox = document.getElementById("webcam-box");
+      if (webcamBox) {
+        webcamBox.innerHTML = "";
+      }
+
+      const startBtn = document.getElementById("start-btn");
+      if (startBtn) {
+        startBtn.disabled = false;
+      }
+
+      const statusEl = document.getElementById("status");
+      if (statusEl) {
+        statusEl.textContent = "Đã tắt camera";
+      }
+    }
+
+    async function init() {
+      if (isRunning) return;
+      const statusEl = document.getElementById("status");
+      const btnEl = document.getElementById("start-btn");
+      btnEl.disabled = true;
+      statusEl.textContent = "Đang tải model.json và metadata.json...";
+
+      try {
+        const metaRes = await fetch(METADATA_URL);
+        if (!metaRes.ok) throw new Error("Không đọc được metadata.json");
+        const metaJson = await metaRes.json();
+        labels = Array.isArray(metaJson.labels) ? metaJson.labels : [];
+
+        model = await tf.loadLayersModel(MODEL_URL);
+
+        const labelContainer = document.getElementById("label-container");
+        labelContainer.innerHTML = "";
+        labels.forEach((lbl, idx) => {
+          if (isExcludedLabel(lbl)) return;
+          const div = document.createElement("div");
+          div.className = "pred-row";
+          div.id = "pred-" + idx;
+          div.textContent = `${lbl}: 0.0%`;
+          labelContainer.appendChild(div);
+        });
+
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: 320, height: 240, facingMode: "environment" },
+          audio: false
+        });
+
+        videoEl = document.createElement("video");
+        videoEl.width = 320;
+        videoEl.height = 240;
+        videoEl.autoplay = true;
+        videoEl.playsInline = true;
+        videoEl.srcObject = stream;
+        mediaStream = stream;
+
+        motionCanvas = document.createElement("canvas");
+        motionCanvas.width = TARGET_SIZE;
+        motionCanvas.height = TARGET_SIZE;
+        motionCtx = motionCanvas.getContext("2d", { willReadFrequently: true });
+        prevGray = null;
+        resetStabilityState();
+
+        const boxEl = document.getElementById("webcam-box");
+        boxEl.innerHTML = "";
+        boxEl.appendChild(videoEl);
+
+        await new Promise((resolve) => {
+          videoEl.onloadedmetadata = () => resolve();
+        });
+
+        isRunning = true;
+        statusEl.textContent = "Camera đang hoạt động (đầu vào chuẩn 96x96x1)";
+        requestAnimationFrame(loop);
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent = "Lỗi khởi tạo: " + err.message;
+        btnEl.disabled = false;
+      }
+    }
+
+    function captureGrayFrame96() {
+      motionCtx.drawImage(videoEl, 0, 0, TARGET_SIZE, TARGET_SIZE);
+      const rgba = motionCtx.getImageData(0, 0, TARGET_SIZE, TARGET_SIZE).data;
+      const gray = new Float32Array(TARGET_SIZE * TARGET_SIZE);
+      for (let i = 0, p = 0; i < rgba.length; i += 4, p++) {
+        gray[p] = (0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2]) / 255.0;
+      }
+      return gray;
+    }
+
+    function computeMotionScore(currGray) {
+      if (!prevGray || prevGray.length !== currGray.length) {
+        return 1.0;
+      }
+      let sumDiff = 0;
+      for (let i = 0; i < currGray.length; i++) {
+        sumDiff += Math.abs(currGray[i] - prevGray[i]);
+      }
+      return sumDiff / currGray.length;
+    }
+
+    function estimateWaterAndWeight(gray96) {
+      const xStart = Math.floor(TARGET_SIZE * 0.15);
+      const xEnd = Math.floor(TARGET_SIZE * 0.85);
+      const topY0 = Math.floor(TARGET_SIZE * 0.15);
+      const topY1 = Math.floor(TARGET_SIZE * 0.45);
+      const botY0 = Math.floor(TARGET_SIZE * 0.55);
+      const botY1 = Math.floor(TARGET_SIZE * 0.90);
+
+      let topSum = 0;
+      let topCount = 0;
+      for (let y = topY0; y < topY1; y++) {
+        for (let x = xStart; x < xEnd; x++) {
+          topSum += gray96[y * TARGET_SIZE + x];
+          topCount++;
+        }
+      }
+
+      let botSum = 0;
+      let botCount = 0;
+      for (let y = botY0; y < botY1; y++) {
+        for (let x = xStart; x < xEnd; x++) {
+          botSum += gray96[y * TARGET_SIZE + x];
+          botCount++;
+        }
+      }
+
+      const topMean = topSum / Math.max(topCount, 1);
+      const botMean = botSum / Math.max(botCount, 1);
+      const darknessDiff = Math.max(0, (topMean - botMean) / Math.max(topMean, 0.01));
+      const hasWater = darknessDiff > WATER_DIFF_THRESHOLD;
+      const estWeightG = hasWater ? Math.round(150 + darknessDiff * 500) : 18;
+
+      return { hasWater, estWeightG, darknessDiff };
+    }
+
+    async function loop() {
+      if (!isRunning || !model || !videoEl) return;
+
+      if (videoEl.readyState >= 2 && motionCtx) {
+        const now = Date.now();
+        const currGray = captureGrayFrame96();
+        const motionScore = computeMotionScore(currGray);
+        prevGray = currGray;
+
+        const summaryEl = document.getElementById("check-summary");
+
+        if (motionScore > MOTION_THRESHOLD) {
+          stableSince = now;
+          scannedCurrentItem = false;
+          if (summaryEl) {
+            summaryEl.innerHTML = "Đang có chuyển động... vui lòng giữ chai nhựa đứng yên 2 giây.";
+          }
+        } else {
+          if (stableSince === null) {
+            stableSince = now;
+          }
+          const elapsed = now - stableSince;
+          const remainSec = Math.max(0, (STABLE_MS - elapsed) / 1000).toFixed(1);
+
+          if (!scannedCurrentItem) {
+            if (elapsed < STABLE_MS) {
+              if (summaryEl) {
+                summaryEl.innerHTML = `Đang giữ yên... quét sau <strong>${remainSec}s</strong>`;
+              }
+            } else {
+              scannedCurrentItem = true;
+              const probs = await predictFrame(videoEl);
+              const waterInfo = estimateWaterAndWeight(currGray);
+              handleScanResult(probs, waterInfo);
+            }
+          }
+        }
+      }
+
+      requestAnimationFrame(loop);
+    }
+
+    async function predictFrame(source) {
+      const inputTensor = tf.tidy(() => {
+        const raw = tf.browser.fromPixels(source);
+        const resized = tf.image.resizeBilinear(raw, [TARGET_SIZE, TARGET_SIZE]);
+        const gray = resized.mean(2).expandDims(-1);
+        const normalized = gray.toFloat().div(255.0);
+        return normalized.expandDims(0);
+      });
+
+      try {
+        const output = model.predict(inputTensor);
+        const tensorToRead = Array.isArray(output) ? output[0] : output;
+        const data = await tensorToRead.data();
+        if (Array.isArray(output)) {
+          output.forEach((t) => t.dispose());
+        } else {
+          output.dispose();
+        }
+        return Array.from(data);
+      } finally {
+        inputTensor.dispose();
+      }
+    }
+
+    function handleScanResult(probs, waterInfo) {
+      let bestIdx = -1;
+      let bestProb = 0;
+
+      probs.forEach((p, idx) => {
+        const name = labels[idx] || `Lớp ${idx + 1}`;
+        const pct = (p * 100).toFixed(1);
+        const row = document.getElementById("pred-" + idx);
+        if (row) row.textContent = `${name}: ${pct}%`;
+
+        if (p > bestProb) {
+          bestProb = p;
+          bestIdx = idx;
+        }
+      });
+
+      const summaryEl = document.getElementById("check-summary");
+      const rewardBox = document.getElementById("reward-box");
+      const detectedLabel = bestIdx >= 0 ? (labels[bestIdx] || `Lớp ${bestIdx + 1}`) : "";
+      const validBottle = bestIdx >= 0 && bestProb >= THRESHOLD && isValidBottleLabel(detectedLabel);
+
+      if (!validBottle) {
+        if (rewardBox) rewardBox.style.display = "none";
+        if (summaryEl) {
+          summaryEl.innerHTML = `<span class="reject-text">Không hợp lệ:</span> Chỉ nhận chai nhựa rỗng (${detectedLabel || "N/A"} - ${(bestProb * 100).toFixed(1)}%).`;
+        }
+        return;
+      }
+
+      if (waterInfo.hasWater) {
+        if (rewardBox) rewardBox.style.display = "none";
+        if (summaryEl) {
+          summaryEl.innerHTML = `<span class="reject-text">Loại bỏ (nghi có nước):</span> Ước lượng ~${waterInfo.estWeightG}g (chênh sáng d=${waterInfo.darknessDiff.toFixed(2)}). Vui lòng đổ hết nước trước khi tái chế.`;
+        }
+        return;
+      }
+
+      if (summaryEl) {
+        summaryEl.innerHTML = `<span class="accept-text">Chấp nhận chai rỗng:</span> ${detectedLabel} (${(bestProb * 100).toFixed(1)}%) | Ước lượng ~${waterInfo.estWeightG}g (d=${waterInfo.darknessDiff.toFixed(2)}).`;
+      }
+      showEVoucher(detectedLabel, waterInfo.estWeightG);
+    }
+  </script>
+</body>
+</html>

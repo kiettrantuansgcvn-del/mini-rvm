@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Vé Đổi Thưởng Mini-RVM</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #f3f7f4; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }
+    .ticket { background: #fff; border: 2px dashed #2e7d32; border-radius: 14px; padding: 24px; max-width: 340px; width: 90%; text-align: center; box-shadow: 0 6px 20px rgba(0,0,0,0.08); }
+    .badge { display: inline-block; background: #e8f5e9; color: #1b5e20; font-weight: bold; padding: 6px 12px; border-radius: 999px; font-size: 13px; margin-bottom: 12px; }
+    .code { font-size: 22px; font-weight: bold; letter-spacing: 1px; color: #111; margin: 10px 0; }
+    .meta { color: #555; font-size: 14px; margin: 6px 0; }
+  </style>
+</head>
+<body>
+  <div class="ticket">
+    <div class="badge">VÉ ĐIỆN TỬ TÁI CHẾ</div>
+    <div class="code" id="code">---</div>
+    <div class="meta" id="item">Vật phẩm: Đang tải...</div>
+    <div class="meta" id="time"></div>
+  </div>
+  <script>
+    const params = new URLSearchParams(location.search);
+    document.getElementById("code").textContent = params.get("code") || "RVM-DEMO";
+    document.getElementById("item").textContent = "Vật phẩm: " + (params.get("item") || "Vật phẩm tái chế");
+    document.getElementById("time").textContent = params.get("time") ? "Thời gian: " + params.get("time") : "";
+  </script>
+</body>
+</html>
