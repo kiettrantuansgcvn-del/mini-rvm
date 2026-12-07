@@ -337,7 +337,8 @@
 
         isRunning = true;
         scanBtn.disabled = false;
-        statusEl.textContent = "Camera đã sẵn sàng — đặt chai rồi bấm Quét Ngay";
+        statusEl.textContent = "Camera đã sẵn sàng — không bấm Quét Ngay sau 30s sẽ tự tắt";
+        scheduleAutoOff30s();
       } catch (err) {
         console.error(err);
         statusEl.textContent = "Lỗi khởi tạo: " + err.message;
@@ -456,4 +457,26 @@
       const validBottle = bestIdx >= 0 && bestProb >= THRESHOLD && isValidBottleLabel(detectedLabel);
 
       if (!validBottle) {
-        if (rewardBox) reward
+        if (rewardBox) rewardBox.style.display = "none";
+        if (summaryEl) {
+          summaryEl.innerHTML = `<span class="reject-text">Không hợp lệ:</span> Chỉ nhận chai nhựa rỗng (${detectedLabel || "N/A"} - ${(bestProb * 100).toFixed(1)}%).<br>Không quét thêm trong <strong>30s</strong> camera sẽ tự tắt.`;
+        }
+        return;
+      }
+
+      if (waterInfo.hasWater) {
+        if (rewardBox) rewardBox.style.display = "none";
+        if (summaryEl) {
+          summaryEl.innerHTML = `<span class="reject-text">Loại bỏ (nghi có nước):</span> Ước lượng ~${waterInfo.estWeightG}g (chênh sáng d=${waterInfo.darknessDiff.toFixed(2)}).<br>Không quét thêm trong <strong>30s</strong> camera sẽ tự tắt.`;
+        }
+        return;
+      }
+
+      if (summaryEl) {
+        summaryEl.innerHTML = `<span class="accept-text">Chấp nhận chai rỗng:</span> ${detectedLabel} (${(bestProb * 100).toFixed(1)}%) | Ước lượng ~${waterInfo.estWeightG}g.<br>Không quét thêm trong <strong>30s</strong> camera sẽ tự tắt.`;
+      }
+      showEVoucher(detectedLabel, waterInfo.estWeightG);
+    }
+  </script>
+</body>
+</html>
